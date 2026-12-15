@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
+	"strings"
 	"text/template"
 	"time"
 
@@ -92,23 +94,33 @@ type WeatherData struct {
 
 func loopImageGet(imageChannel chan []byte) {
 	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
 
-	image, err := fetchDriveImage()
+	var (
+		image []byte
+		err   error
+	)
 
-	if err != nil {
-		fmt.Println(err)
-		return
+	for {
+		image, err = fetchDriveImage()
+		if err == nil {
+			break
+		}
+
+		fmt.Println("error getting initial image, " + err.Error())
+		time.Sleep(30 * time.Second)
 	}
 
 	for {
 		select {
 		case <-ticker.C:
-			image, err = fetchDriveImage()
-
+			newImage, err := fetchDriveImage()
 			if err != nil {
-				fmt.Println(err)
-				return
+				// keep serving the last good image rather than killing the loop
+				fmt.Println("error refreshing image, " + err.Error())
+				continue
 			}
+			image = newImage
 
 		case imageChannel <- image:
 			fmt.Println("Sent image")
@@ -216,40 +228,84 @@ func getOpenWeather() (PersistedWeather, error) {
 
 }
 
-func fetchDriveImage() ([]byte, error) {
-	retries := 3
-	resp := &http.Response{}
-	err := error(nil)
+const (
+	// shared Drive folder the court camera uploads into
+	driveFolderID = "1pwsm-3HQ0eL70Gyk1RkSWtUWJetZxIz_"
+	// last known file id, used if the folder listing can't be read
+	fallbackImageID = "1DINybDM82wJ0sqVOsn2F4iWSC9UIYy_w"
+)
 
-	for retries > 0 {
-		resp, err = http.Get("https://drive.google.com/uc?export=view&id=1Ga9-RL1Euml-5MYaL2qA2g3KgBPMGxFd")
+var (
+	folderEntryRe = regexp.MustCompile(`id="entry-([A-Za-z0-9_-]+)"`)
+	httpClient    = &http.Client{Timeout: 30 * time.Second}
+)
 
-		if err != nil {
-			fmt.Println("error fetching image, " + err.Error())
-			time.Sleep(5 * time.Second)
-			retries--
-			continue
-		} else {
-			break
-		}
+// The uploader sometimes replaces the image with a brand new Drive file
+// (new id) instead of updating it in place, so look up whatever file is
+// currently in the shared folder rather than hardcoding an id.
+func currentImageID() (string, error) {
+	resp, err := httpClient.Get("https://drive.google.com/embeddedfolderview?id=" + driveFolderID)
+	if err != nil {
+		return "", err
 	}
-
-	if resp == nil {
-		fmt.Println("retries exceeded on image fetch")
-		return nil, err
-	}
-
 	defer resp.Body.Close()
 
-	image, err := io.ReadAll(resp.Body)
-
-	if err != nil {
-		fmt.Println(err)
-		return nil, err
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("folder listing returned status %d", resp.StatusCode)
 	}
 
-	return image, nil
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
 
+	match := folderEntryRe.FindSubmatch(body)
+	if match == nil {
+		return "", fmt.Errorf("no files found in drive folder")
+	}
+
+	return string(match[1]), nil
+}
+
+func fetchDriveImage() ([]byte, error) {
+	id, err := currentImageID()
+	if err != nil {
+		fmt.Println("error listing drive folder, using fallback id: " + err.Error())
+		id = fallbackImageID
+	}
+
+	var lastErr error
+
+	for retries := 3; retries > 0; retries-- {
+		image, err := fetchDriveFile(id)
+		if err == nil {
+			return image, nil
+		}
+
+		lastErr = err
+		fmt.Println("error fetching image, " + err.Error())
+		time.Sleep(5 * time.Second)
+	}
+
+	return nil, fmt.Errorf("retries exceeded on image fetch: %w", lastErr)
+}
+
+func fetchDriveFile(id string) ([]byte, error) {
+	resp, err := httpClient.Get("https://drive.google.com/uc?export=view&id=" + id)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("image fetch returned status %d", resp.StatusCode)
+	}
+
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/") {
+		return nil, fmt.Errorf("image fetch returned content type %q", ct)
+	}
+
+	return io.ReadAll(resp.Body)
 }
 
 func enableCors(w *http.ResponseWriter) {
@@ -306,6 +362,7 @@ func main() {
 	http.HandleFunc("/court", func(w http.ResponseWriter, r *http.Request) {
 		enableCors(&w)
 		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 
 		_, err := w.Write(<-imageChannel)
