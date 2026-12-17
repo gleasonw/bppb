@@ -15,7 +15,7 @@
         class="flex flex-col bg-white rounded-lg sm:p-8 shadow-lg transition-all gap-10"
       >
         <div class="flex w-full flex-col">
-          <img src="/court" alt="court" class="" />
+          <img id="court" src="/court" alt="court" class="" />
           <a
             href="https://drive.google.com/drive/folders/1pwsm-3HQ0eL70Gyk1RkSWtUWJetZxIz_?usp=sharing"
             target="_blank"
@@ -25,7 +25,7 @@
           >
         </div>
 
-        <section class="flex gap-5 justify-between">
+        <section id="current-weather" class="flex gap-5 justify-between">
           <div class="flex w-full justify-center items-center gap-5">
             <img
               src="http://openweathermap.org/img/wn/{{(index .Weather.Current.Weather 0).Icon}}.png"
@@ -60,7 +60,7 @@
             <p class="text-sm pl-2">mph</p>
           </div>
         </section>
-        <section class="flex flex-col gap-3">
+        <section id="hourly-weather" class="flex flex-col gap-3">
           {{range .Weather.Hourly}}
           <div class="grid grid-cols-2 p-4 items-center">
             <div class="grid grid-cols-4 gap-2 items-center">
@@ -114,9 +114,8 @@
       </div>
     </div>
     <script>
-      document.addEventListener("DOMContentLoaded", function () {
-        const timeElements = document.querySelectorAll("[data-time]");
-        timeElements.forEach((element) => {
+      function formatWeather(root) {
+        root.querySelectorAll("[data-time]").forEach((element) => {
           const timestamp = parseInt(element.getAttribute("data-time"), 10);
           const date = new Date(timestamp * 1000);
           element.textContent = date.toLocaleTimeString("en-US", {
@@ -125,24 +124,76 @@
           });
         });
 
-        const windSpeedElements = document.querySelectorAll("[data-windspeed]");
-        const temperatureElements =
-          document.querySelectorAll("[data-temperature]");
-
-        windSpeedElements.forEach((element) => {
+        root.querySelectorAll("[data-windspeed]").forEach((element) => {
           const speed = parseFloat(element.getAttribute("data-windspeed"));
           element.textContent = Math.round(speed);
         });
 
-        temperatureElements.forEach((element) => {
+        root.querySelectorAll("[data-temperature]").forEach((element) => {
           const temperature = parseFloat(
             element.getAttribute("data-temperature")
           );
           element.textContent = Math.round(temperature);
         });
-      });
+      }
 
-      setInterval(() => location.reload(), 4 * 60 * 1000);
+      // Swap in a new court image only once it has loaded, so a failed
+      // fetch leaves the last good image on screen.
+      function refreshCourt() {
+        const next = new Image();
+        next.onload = () => {
+          document.getElementById("court").src = next.src;
+        };
+        next.src = "/court?t=" + Date.now();
+      }
+
+      // Pull fresh weather without a full reload (which Plausible would
+      // count as a pageview) and replace just the weather sections.
+      async function refreshWeather() {
+        try {
+          const resp = await fetch("/?refresh=1", { cache: "no-store" });
+          if (!resp.ok) return;
+          const doc = new DOMParser().parseFromString(
+            await resp.text(),
+            "text/html"
+          );
+          for (const id of ["current-weather", "hourly-weather"]) {
+            const fresh = doc.getElementById(id);
+            const current = document.getElementById(id);
+            if (fresh && current) {
+              formatWeather(fresh);
+              current.replaceWith(fresh);
+            }
+          }
+        } catch (err) {
+          console.error("weather refresh failed", err);
+        }
+      }
+
+      const COURT_INTERVAL = 2 * 60 * 1000;
+      const WEATHER_INTERVAL = 15 * 60 * 1000;
+      let lastCourt = Date.now();
+      let lastWeather = Date.now();
+
+      function tick() {
+        if (document.hidden) return;
+        const now = Date.now();
+        if (now - lastCourt >= COURT_INTERVAL) {
+          lastCourt = now;
+          refreshCourt();
+        }
+        if (now - lastWeather >= WEATHER_INTERVAL) {
+          lastWeather = now;
+          refreshWeather();
+        }
+      }
+
+      document.addEventListener("DOMContentLoaded", () =>
+        formatWeather(document)
+      );
+      // Background tabs skip refreshes; catch up as soon as one is shown.
+      document.addEventListener("visibilitychange", tick);
+      setInterval(tick, 15 * 1000);
     </script>
   </body>
 </html>
